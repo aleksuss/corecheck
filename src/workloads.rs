@@ -16,6 +16,7 @@ use sha2::{Digest as _, Sha256};
 use sha3::Sha3_256;
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 pub trait Workload {
@@ -28,18 +29,30 @@ pub trait Workload {
     fn run(&mut self, unit: usize) -> Result<u64, String>;
 }
 
-/// Builds the workloads. The data depends on the seed only.
-pub fn build(seed: u64) -> Result<Vec<Box<dyn Workload>>, String> {
-    let corpus = Rc::new(Corpus::new(seed));
+/// What a worker is asked to run besides the workloads which are always run.
+#[derive(Default)]
+pub struct BuildOptions {
+    /// The directory for the database of the `memtable` workload, which is run if it is set.
+    pub memtable_dir: Option<PathBuf>,
+}
 
-    Ok(vec![
+/// Builds the workloads. The data depends on the seed only.
+pub fn build(seed: u64, options: &BuildOptions) -> Result<Vec<Box<dyn Workload>>, String> {
+    let corpus = Rc::new(Corpus::new(seed));
+    let mut workloads: Vec<Box<dyn Workload>> = vec![
         Box::new(Memory::new(seed)),
         Box::new(Lz4::new(corpus.clone())?),
         Box::new(Zstd::new(corpus.clone())?),
         Box::new(Json { corpus }),
         Box::new(Hash::new(seed)?),
         Box::new(OrderedMap { seed }),
-    ])
+    ];
+
+    if let Some(directory) = &options.memtable_dir {
+        workloads.push(crate::memtable::build(seed, directory)?);
+    }
+
+    Ok(workloads)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -59,8 +72,11 @@ const COSTS: [&str; 8] = [
     "WASM_INSTRUCTION",
     "WRITE_MEMORY_BYTE",
 ];
-/// The sizes of the documents: the JSON of a block of the service was 0.6-2.9 MB.
-const DOCUMENT_SIZES: [usize; 4] = [700_000, 1_400_000, 2_000_000, 2_900_000];
+/// The sizes of the documents. The JSON of a block of the service was 0.6-2.9 MB; the
+/// small documents give units which fit into a short burst of work.
+const DOCUMENT_SIZES: [usize; 7] = [
+    8_000, 40_000, 200_000, 700_000, 1_400_000, 2_000_000, 2_900_000,
+];
 const SHARDS: usize = 6;
 
 /// JSON documents shaped like the blocks the service decodes.
@@ -221,7 +237,7 @@ fn block_document(rng: &mut Rng, target: usize) -> Vec<u8> {
 
 /// Larger than the caches of a core, like the buffers of the blocks.
 const MEMORY_SIZE: usize = 32 << 20;
-const MEMORY_UNITS: usize = 6;
+const MEMORY_UNITS: usize = 9;
 
 struct Memory {
     seed: u64,
@@ -349,6 +365,25 @@ impl Workload for Memory {
             }
             4 => return self.probe(unit, 24, "the vector compare", simd::first_difference),
             5 => return self.probe(unit, 12, "the libc compare", libc_first_difference),
+            // Short units: copies of a part of the buffer.
+            6..=8 => {
+                let (len, what): (usize, &str) = match unit {
+                    6 => (64 << 10, "the short vector copy"),
+                    7 => (1 << 20, "the short `rep movsb` copy"),
+                    _ => (256 << 10, "the short libc copy"),
+                };
+                let from = unit * 4097;
+                let to = unit * 8191 + 5;
+                let (src, dst) = (&self.src[from..from + len], &mut self.dst[to..to + len]);
+
+                match unit {
+                    6 => simd::copy(dst, src),
+                    7 => simd::copy_string_op(dst, src),
+                    _ => dst.copy_from_slice(src),
+                }
+                Self::verify(what, dst, src)?;
+                return Ok(combine(&[unit as u64, digest(dst)]));
+            }
             _ => unreachable!("the memory workload has {MEMORY_UNITS} units"),
         }
 
@@ -557,7 +592,9 @@ impl Workload for Json {
 // ---------------------------------------------------------------------------------------
 
 const HASH_SIZE: usize = 4 << 20;
-const HASH_UNITS: usize = 8;
+const HASH_UNITS: usize = 12;
+/// The lengths of the data of the last units, which are short.
+const HASH_SHORT: [usize; 4] = [1024, 4096, 65_536, 524_288];
 /// SHA-256 and SHA3-256 of "abc" from the standards (FIPS 180-4, FIPS 202).
 const SHA256_ABC: [u8; 32] = [
     0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
@@ -602,12 +639,13 @@ impl Hash {
         let mut rng = Rng::new(seed ^ 0x4a54);
         let mut data = vec![0; HASH_SIZE];
         rng.fill(&mut data);
-        let ranges = (0..HASH_UNITS)
+        let mut ranges: Vec<(usize, usize)> = (HASH_SHORT.len()..HASH_UNITS)
             .map(|_| {
                 let offset = rng.below(4096);
                 (offset, HASH_SIZE - offset - rng.below(4096))
             })
             .collect();
+        ranges.extend(HASH_SHORT.map(|len| (rng.below(HASH_SIZE - len), len)));
 
         Ok(Self { data, ranges })
     }
@@ -654,7 +692,8 @@ fn hex(bytes: &[u8]) -> String {
 // An ordered map with 32-byte keys, like the memtable of RocksDB with the receipts
 // ---------------------------------------------------------------------------------------
 
-const MAP_KEYS: usize = 60_000;
+/// The number of the keys of a unit. The last units are short.
+const MAP_KEYS: [usize; 5] = [60_000, 60_000, 60_000, 2_000, 200];
 
 struct OrderedMap {
     seed: u64,
@@ -666,12 +705,13 @@ impl Workload for OrderedMap {
     }
 
     fn units(&self) -> usize {
-        3
+        MAP_KEYS.len()
     }
 
     fn run(&mut self, unit: usize) -> Result<u64, String> {
+        let count = MAP_KEYS[unit];
         let mut rng = Rng::new(self.seed ^ (unit as u64 + 1).wrapping_mul(0x51_7cc1));
-        let keys: Vec<[u8; 32]> = (0..MAP_KEYS)
+        let keys: Vec<[u8; 32]> = (0..count)
             .map(|_| {
                 let mut key = [0; 32];
                 rng.fill(&mut key);
@@ -685,8 +725,8 @@ impl Workload for OrderedMap {
         }
 
         let mut sum = 0u64;
-        for step in 0..MAP_KEYS {
-            let index = (step * 7919) % MAP_KEYS;
+        for step in 0..count {
+            let index = (step * 7919) % count;
             match map.get(&keys[index]) {
                 Some(value) if *value == index as u64 => {
                     sum = (sum ^ *value)
@@ -707,7 +747,7 @@ impl Workload for OrderedMap {
             }
         }
 
-        let expected = MAP_KEYS - MAP_KEYS.div_ceil(10);
+        let expected = count - count.div_ceil(10);
         if map.len() != expected {
             return Err(format!(
                 "the map has {} keys instead of {expected}",
@@ -732,12 +772,12 @@ impl Workload for OrderedMap {
 
 #[cfg(test)]
 mod tests {
-    use super::{build, Corpus, Json, Lz4, Memory, Workload, Zstd, MEMORY_SIZE};
+    use super::{build, BuildOptions, Corpus, Json, Lz4, Memory, Workload, Zstd, MEMORY_SIZE};
     use serde_json::Value;
     use std::rc::Rc;
 
     fn digests(seed: u64) -> Vec<(String, usize, u64)> {
-        let mut workloads = build(seed).unwrap();
+        let mut workloads = build(seed, &BuildOptions::default()).unwrap();
         let mut digests = Vec::new();
 
         for workload in &mut workloads {
@@ -758,9 +798,9 @@ mod tests {
         let first = digests(1);
 
         assert_eq!(first, digests(1));
-        assert_eq!(first.len(), 6 + 8 + 8 + 4 + 8 + 3);
+        assert_eq!(first.len(), 9 + 14 + 14 + 7 + 12 + 5);
 
-        let mut workloads = build(1).unwrap();
+        let mut workloads = build(1, &BuildOptions::default()).unwrap();
         for _ in 0..2 {
             for workload in &mut workloads {
                 for unit in (0..workload.units()).rev() {
@@ -784,10 +824,10 @@ mod tests {
     fn documents_look_like_blocks() {
         let corpus = Corpus::new(5);
 
-        assert_eq!(corpus.documents.len(), 4);
+        assert_eq!(corpus.documents.len(), 7);
         for (document, size) in corpus.documents.iter().zip(super::DOCUMENT_SIZES) {
             assert!(
-                document.len() >= size && document.len() < size * 5 / 4,
+                document.len() >= size && document.len() < size * 5 / 4 + 8_000,
                 "{}",
                 document.len()
             );

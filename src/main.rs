@@ -1,14 +1,20 @@
 //! corecheck: finds CPUs which compute wrong results.
 //!
-//! The supervisor tests one CPU at a time. For every CPU it starts a worker, a child process
-//! bound to that CPU, which repeats verified workloads and reports every wrong result. A
-//! worker killed by a signal is counted as a failure of its CPU and replaced with a new one.
-//! The results of the workers are compared with a reference computed on the reference CPUs.
+//! The supervisor tests the CPUs in turns. In a turn it starts a worker for every tested CPU:
+//! a child process bound to that CPU, which repeats verified workloads and reports every
+//! wrong result. A worker killed by a signal is counted as a failure of its CPU and replaced
+//! with a new one. The results of the workers are compared with a reference computed on the
+//! reference CPUs.
+//!
+//! By default a turn is one CPU with the rest of the machine left alone. The modes change
+//! the conditions of a turn: `--bursty` makes the work come in bursts, `--smt` tests all
+//! threads of a core together, `--background` loads other CPUs, `--memtable` adds RocksDB.
 
 // `%` and `chunks_exact` are kept instead of `is_multiple_of` and `as_chunks`, which older
 // compilers don't have.
 #![allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 
+mod memtable;
 mod simd;
 mod sys;
 mod util;
@@ -19,9 +25,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
+use worker::Pace;
 
 /// The CPUs of the investigated host: the suspected ones and the control ones.
 const DEFAULT_CPUS: &str = "8,9,10,11,0,2,4,12,16";
@@ -29,6 +36,7 @@ const DEFAULT_CPUS: &str = "8,9,10,11,0,2,4,12,16";
 const DEFAULT_REFERENCE_CPUS: &str = "0,16";
 const DEFAULT_SECONDS: u64 = 600;
 const DEFAULT_SEED: u64 = 0x5eed_c0de;
+const DEFAULT_BACKGROUND_DUTY: u32 = 50;
 /// A CPU which crashes its worker this many times within one turn isn't tested further.
 const MAX_CRASHES_PER_TURN: u32 = 50;
 /// How many wrong results of a CPU are listed in the report.
@@ -37,11 +45,14 @@ const MAX_DETAILS: usize = 40;
 const USAGE: &str = "\
 corecheck - per-core CPU correctness check
 
-Tests one CPU at a time: a child process is bound to the CPU with sched_setaffinity(2) and
+Tests CPUs one at a time: a child process is bound to the CPU with sched_setaffinity(2) and
 repeats verified workloads (AVX2 copy and compare of large buffers, LZ4 and zstd with
-checksums, JSON, SHA-256/SHA3-256, an ordered map). Every result is compared with the
-reference computed on the reference CPUs. A crash of the child is counted as a failure of
-the tested CPU.
+checksums, JSON, SHA-256/SHA3-256, an ordered map, optionally RocksDB). Every result is
+compared with the reference computed on the reference CPUs. A crash of the child is counted
+as a failure of the tested CPU.
+
+A faulty core may fail only under particular conditions, so a PASS in one mode doesn't mean
+that the core is healthy. The modes below change the conditions and can be combined.
 
 USAGE:
     corecheck [OPTIONS]
@@ -51,10 +62,24 @@ OPTIONS:
                            e.g. 8,10,0-3 or `all` for every CPU of the system
     --reference-cpus LIST  one or two CPUs which compute the reference; two CPUs must
                            agree with each other [default: 0,16]
-    --seconds N            test time of a CPU in one round [default: 600]
+    --seconds N            test time of a turn [default: 600]
     --rounds N             how many times the list of CPUs is repeated [default: 1]
     --seed N               seed of the test data [default: 0x5eedc0de]
     --report PATH          file for the report [default: corecheck-report-<UTC time>.txt]
+
+MODES:
+    --bursty               work in random bursts of 0.5-50 ms with sleeps of 1-100 ms, so
+                           the core keeps waking up and changing frequency and voltage
+    --smt                  test all threads of a core at the same time (CPU 8 with 9);
+                           every thread is verified and reported
+    --background LIST      load these CPUs during every turn, except the tested ones;
+                           `all` for every CPU. The background is verified as well
+    --background-duty N    how busy the background CPUs are, in percent [default: 50]
+    --memtable DIR         add real RocksDB writes and reads; DIR is for the databases
+                           and should be on tmpfs, e.g. /dev/shm/corecheck. Needs a binary
+                           built with `--features rocksdb`
+
+OTHER:
     --no-pin               don't bind the workers to CPUs (to try the tool on other systems;
                            the result says nothing about particular CPUs)
     --self-test            show how a wrong result and a crash are reported, on fake CPUs
@@ -73,6 +98,11 @@ struct Config {
     rounds: u32,
     seed: u64,
     report: Option<PathBuf>,
+    bursty: bool,
+    smt: bool,
+    background: Vec<usize>,
+    background_duty: u32,
+    memtable: Option<PathBuf>,
     pin: bool,
     self_test: bool,
     command_line: String,
@@ -87,9 +117,14 @@ fn parse_number(text: &str) -> Result<u64, String> {
     parsed.map_err(|_| format!("`{text}` isn't a number"))
 }
 
-fn all_cpus() -> Result<Vec<usize>, String> {
-    let online = sys::read_trimmed("/sys/devices/system/cpu/online")
-        .ok_or("the list of the CPUs of the system isn't available, give --cpus a list")?;
+fn parse_cpus(text: &str) -> Result<Vec<usize>, String> {
+    if text != "all" {
+        return sys::parse_cpu_list(text);
+    }
+
+    let online = sys::read_trimmed("/sys/devices/system/cpu/online").ok_or(
+        "the list of the CPUs of the system isn't available, give a list instead of `all`",
+    )?;
 
     sys::parse_cpu_list(&online)
 }
@@ -108,6 +143,11 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         rounds: 1,
         seed: DEFAULT_SEED,
         report: None,
+        bursty: false,
+        smt: false,
+        background: Vec::new(),
+        background_duty: DEFAULT_BACKGROUND_DUTY,
+        memtable: None,
         pin: true,
         self_test: false,
         command_line: args.join(" "),
@@ -116,6 +156,8 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
     let mut mode = None;
     let mut worker_cpu = None;
     let mut reference = None;
+    let mut pace = Pace::Continuous;
+    let mut memtable_dir = None;
     let mut iter = args.iter().skip(1);
 
     while let Some(arg) = iter.next() {
@@ -127,12 +169,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
 
         match arg.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
-            "--cpus" => {
-                config.cpus = match value()? {
-                    "all" => all_cpus()?,
-                    list => sys::parse_cpu_list(list)?,
-                };
-            }
+            "--cpus" => config.cpus = parse_cpus(value()?)?,
             "--reference-cpus" => {
                 config.reference_cpus = sys::parse_cpu_list(value()?)?;
                 if config.reference_cpus.len() > 2 {
@@ -143,6 +180,17 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             "--rounds" => config.rounds = parse_number(value()?)?.clamp(1, 1_000_000) as u32,
             "--seed" => config.seed = parse_number(value()?)?,
             "--report" => config.report = Some(PathBuf::from(value()?)),
+            "--bursty" => config.bursty = true,
+            "--smt" => config.smt = true,
+            "--background" => config.background = parse_cpus(value()?)?,
+            "--background-duty" => {
+                let duty = parse_number(value()?)?;
+                if !(1..=100).contains(&duty) {
+                    return Err("--background-duty is a percentage from 1 to 100".into());
+                }
+                config.background_duty = duty as u32;
+            }
+            "--memtable" => config.memtable = Some(PathBuf::from(value()?)),
             "--no-pin" => config.pin = false,
             "--self-test" => config.self_test = true,
             // The options of a worker, which the supervisor starts.
@@ -161,6 +209,8 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 };
             }
             "--reference" => reference = Some(PathBuf::from(value()?)),
+            "--pace" => pace = Pace::parse(value()?)?,
+            "--memtable-dir" => memtable_dir = Some(PathBuf::from(value()?)),
             other => return Err(format!("unknown option `{other}`, see --help")),
         }
     }
@@ -172,7 +222,14 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             seconds: config.seconds,
             seed: config.seed,
             reference,
+            pace,
+            memtable_dir,
         }));
+    }
+    if config.memtable.is_some() && !memtable::AVAILABLE {
+        return Err("--memtable needs a binary built with RocksDB: \
+             build with `--features rocksdb`, see the README"
+            .into());
     }
 
     Ok(Invocation::Supervisor(config))
@@ -226,7 +283,9 @@ struct WorkerRun {
     max_khz: u64,
     sum_khz: u64,
     samples: u64,
-    vector: Option<String>,
+    /// In thousandths of a degree Celsius.
+    max_temperature: u64,
+    busy_ms: u64,
     seconds: f64,
     end: End,
 }
@@ -236,7 +295,9 @@ struct WorkerRequest<'a> {
     cpu: Option<usize>,
     seconds: u64,
     seed: u64,
-    reference: Option<&'a PathBuf>,
+    reference: Option<&'a Path>,
+    pace: Pace,
+    memtable_dir: Option<&'a Path>,
     inject: Option<&'a str>,
 }
 
@@ -256,11 +317,15 @@ fn run_worker(request: &WorkerRequest) -> Result<WorkerRun, String> {
         ])
         .args(["--seconds", &request.seconds.to_string()])
         .args(["--seed", &request.seed.to_string()])
+        .args(["--pace", &request.pace.argument()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(reference) = request.reference {
         command.arg("--reference").arg(reference);
+    }
+    if let Some(directory) = request.memtable_dir {
+        command.arg("--memtable-dir").arg(directory);
     }
     match request.inject {
         Some(inject) => command.env(worker::INJECT, inject),
@@ -293,7 +358,8 @@ fn run_worker(request: &WorkerRequest) -> Result<WorkerRun, String> {
         max_khz: 0,
         sum_khz: 0,
         samples: 0,
-        vector: None,
+        max_temperature: 0,
+        busy_ms: 0,
         seconds: 0.0,
         end: End::Completed,
     };
@@ -307,7 +373,6 @@ fn run_worker(request: &WorkerRequest) -> Result<WorkerRun, String> {
         let mut fields = rest.split(' ');
 
         match kind {
-            "START" => run.vector = fields.nth(1).map(str::to_owned),
             "REF" => {
                 let entry = (|| {
                     let workload = fields.next()?.to_owned();
@@ -339,9 +404,13 @@ fn run_worker(request: &WorkerRequest) -> Result<WorkerRun, String> {
                 run.stats.extend(entry);
             }
             "FREQ" => {
-                let mut number = || fields.next().and_then(|field| field.parse().ok());
-                if let (Some(max), Some(sum), Some(samples)) = (number(), number(), number()) {
-                    (run.max_khz, run.sum_khz, run.samples) = (max, sum, samples);
+                let numbers: Vec<u64> = fields.map_while(|field| field.parse().ok()).collect();
+                if let [max, sum, samples, temperature, busy] = numbers[..] {
+                    run.max_khz = max;
+                    run.sum_khz = sum;
+                    run.samples = samples;
+                    run.max_temperature = temperature;
+                    run.busy_ms = busy;
                 }
             }
             "END" => ended = true,
@@ -399,7 +468,10 @@ fn run_worker(request: &WorkerRequest) -> Result<WorkerRun, String> {
 #[derive(Default)]
 struct CpuReport {
     cpu: usize,
+    /// The CPU only loads the machine while other CPUs are tested.
+    background: bool,
     seconds: f64,
+    busy_ms: u64,
     units: BTreeMap<String, u64>,
     errors: BTreeMap<String, u64>,
     crashes: u32,
@@ -408,11 +480,28 @@ struct CpuReport {
     max_khz: u64,
     sum_khz: u64,
     samples: u64,
+    max_temperature: u64,
     skipped: Option<String>,
     stopped: Option<String>,
 }
 
 impl CpuReport {
+    fn new(cpu: usize, background: bool) -> Self {
+        Self {
+            cpu,
+            background,
+            ..Default::default()
+        }
+    }
+
+    fn label(&self) -> String {
+        format!(
+            "CPU {}{}",
+            self.cpu,
+            if self.background { " (background)" } else { "" }
+        )
+    }
+
     fn total_units(&self) -> u64 {
         self.units.values().sum()
     }
@@ -469,34 +558,58 @@ impl CpuReport {
             lines.push(self.detail(offset + seconds, text));
         }
         self.seconds += run.seconds;
+        self.busy_ms += run.busy_ms;
         self.max_khz = self.max_khz.max(run.max_khz);
         self.sum_khz += run.sum_khz;
         self.samples += run.samples;
+        self.max_temperature = self.max_temperature.max(run.max_temperature);
 
         lines
     }
 }
 
-/// Whether the test goes on after a turn of a CPU.
+/// Whether the test goes on after a turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Flow {
     Continue,
     Stop,
 }
 
-/// Tests the CPU for the time of one round.
-fn test_cpu(
-    config: &Config,
-    report: &mut CpuReport,
-    reference: &PathBuf,
-    inject: Option<&str>,
-) -> Result<Flow, String> {
-    let turn = Instant::now();
-    let mut crashes = 0;
+/// What is fixed for the whole test.
+struct Shared<'a> {
+    config: &'a Config,
+    reference: &'a Path,
+}
 
-    loop {
+/// The directory of the database of a worker.
+fn memtable_dir(config: &Config, name: &str) -> Option<PathBuf> {
+    config.memtable.as_ref().map(|base| base.join(name))
+}
+
+/// Runs workers on the CPU for the time of one turn.
+fn test_cpu(shared: &Shared, report: &mut CpuReport, inject: Option<&str>) -> Result<Flow, String> {
+    let config = shared.config;
+    let turn = Instant::now();
+    let label = report.label();
+    let mut crashes = 0;
+    // The background keeps to its share of the load and doesn't run RocksDB.
+    let (pace, database) = if report.background {
+        (Pace::Duty(config.background_duty), None)
+    } else if config.bursty {
+        (
+            Pace::Bursty,
+            memtable_dir(config, &format!("cpu{}", report.cpu)),
+        )
+    } else {
+        (
+            Pace::Continuous,
+            memtable_dir(config, &format!("cpu{}", report.cpu)),
+        )
+    };
+    let flow = loop {
         let elapsed = turn.elapsed().as_secs();
         if elapsed >= config.seconds {
-            return Ok(Flow::Continue);
+            break Flow::Continue;
         }
 
         let run = run_worker(&WorkerRequest {
@@ -504,41 +617,104 @@ fn test_cpu(
             cpu: config.pin.then_some(report.cpu),
             seconds: config.seconds - elapsed,
             seed: config.seed,
-            reference: Some(reference),
+            reference: Some(shared.reference),
+            pace,
+            memtable_dir: database.as_deref(),
             inject,
         })?;
         for line in report.add(&run) {
-            println!("      {line}");
+            println!("      {label}: {line}");
         }
 
         match run.end {
-            End::Completed => return Ok(Flow::Continue),
+            End::Completed => break Flow::Continue,
             End::Skipped(reason) => {
-                println!("      skipped: {reason}");
+                println!("      {label}: skipped: {reason}");
                 report.skipped = Some(reason);
-                return Ok(Flow::Continue);
+                break Flow::Continue;
             }
             End::Stopped(reason) => {
-                println!("      {reason}");
+                println!("      {label}: {reason}");
                 report.stopped = Some(reason);
-                return Ok(Flow::Stop);
+                break Flow::Stop;
             }
             End::Crashed(reason) => {
                 report.crashes += 1;
                 crashes += 1;
                 let line = report.detail(report.seconds, &reason);
-                println!("      {line}");
+                println!("      {label}: {line}");
                 if crashes >= MAX_CRASHES_PER_TURN {
                     let line = report.detail(
                         report.seconds,
-                        "too many crashes: the CPU isn't tested further in this round",
+                        "too many crashes: the CPU isn't tested further in this turn",
                     );
-                    println!("      {line}");
-                    return Ok(Flow::Continue);
+                    println!("      {label}: {line}");
+                    break Flow::Continue;
                 }
             }
         }
+    };
+
+    // A crashed worker leaves its database behind.
+    if let Some(database) = database {
+        let _ = std::fs::remove_dir_all(database);
     }
+
+    Ok(flow)
+}
+
+/// The turns of a round: the CPUs which are tested at the same time. `siblings` gives the
+/// threads of the core of a CPU.
+fn turns(cpus: &[usize], smt: bool, siblings: impl Fn(usize) -> Vec<usize>) -> Vec<Vec<usize>> {
+    let mut turns: Vec<Vec<usize>> = Vec::new();
+
+    for cpu in cpus {
+        if turns.iter().flatten().any(|tested| tested == cpu) {
+            continue;
+        }
+        turns.push(if smt { siblings(*cpu) } else { vec![*cpu] });
+    }
+
+    turns
+}
+
+/// Tests the CPUs of the turn at the same time, with the background load on the others.
+fn run_turn(
+    shared: &Shared,
+    turn: &[usize],
+    tested: &mut [CpuReport],
+    background: &mut [CpuReport],
+    injections: &BTreeMap<usize, &str>,
+) -> Result<Flow, String> {
+    let foreground = tested
+        .iter_mut()
+        .filter(|report| turn.contains(&report.cpu));
+    let background = background
+        .iter_mut()
+        .filter(|report| !turn.contains(&report.cpu));
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = foreground
+            .chain(background)
+            .map(|report| {
+                let inject = injections.get(&report.cpu).copied();
+                scope.spawn(move || test_cpu(shared, report, inject))
+            })
+            .collect();
+        let mut flow = Flow::Continue;
+        let mut failure = None;
+
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(Flow::Continue)) => {}
+                Ok(Ok(Flow::Stop)) => flow = Flow::Stop,
+                Ok(Err(error)) => failure = Some(error),
+                Err(_) => failure = Some("a thread of the supervisor panicked".to_owned()),
+            }
+        }
+
+        failure.map_or(Ok(flow), Err)
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -562,14 +738,20 @@ fn compute_reference(config: &Config) -> Result<(PathBuf, String), String> {
     let mut results: Vec<Vec<(String, usize, u64)>> = Vec::new();
 
     for cpu in &cpus {
+        let database = memtable_dir(config, &format!("reference{}", results.len()));
         let run = run_worker(&WorkerRequest {
             mode: "reference",
             cpu: *cpu,
             seconds: 0,
             seed: config.seed,
             reference: None,
+            pace: Pace::Continuous,
+            memtable_dir: database.as_deref(),
             inject: None,
         })?;
+        if let Some(database) = database {
+            let _ = std::fs::remove_dir_all(database);
+        }
         let problem = match run.end {
             End::Completed if !run.references.is_empty() => None,
             End::Completed => Some("it returned nothing".to_owned()),
@@ -605,10 +787,10 @@ fn compute_reference(config: &Config) -> Result<(PathBuf, String), String> {
 
     let reference = &results[0];
     let path = std::env::temp_dir().join(format!("corecheck-{}.reference", std::process::id()));
-    let text: String = reference
-        .iter()
-        .map(|(workload, unit, digest)| format!("{workload} {unit} {digest:016x}\n"))
-        .collect();
+    let mut text = String::new();
+    for (workload, unit, digest) in reference {
+        let _ = writeln!(text, "{workload} {unit} {digest:016x}");
+    }
     std::fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))?;
 
     let description = match cpus.as_slice() {
@@ -628,19 +810,111 @@ fn compute_reference(config: &Config) -> Result<(PathBuf, String), String> {
 // The report
 // ---------------------------------------------------------------------------------------
 
-fn render(
-    config: &Config,
-    host: &sys::Host,
-    started: &str,
-    reference: &str,
-    vector: &str,
-    reports: &[CpuReport],
+/// The conditions of the test, for the report.
+fn describe_modes(config: &Config) -> Vec<String> {
+    let mut modes = vec![if config.bursty {
+        "bursty: bursts of work of 0.5-50 ms with sleeps of 1-100 ms".to_owned()
+    } else {
+        "continuous: the tested CPU works without pauses".to_owned()
+    }];
+
+    modes.push(if config.smt {
+        "smt: all threads of a core are tested at the same time".to_owned()
+    } else {
+        "one CPU at a time".to_owned()
+    });
+    modes.push(if config.background.is_empty() {
+        "no background: the other CPUs aren't loaded by the tool".to_owned()
+    } else {
+        format!(
+            "background: {} other CPUs are loaded for {}% of the time",
+            config.background.len(),
+            config.background_duty
+        )
+    });
+    if let Some(directory) = &config.memtable {
+        modes.push(format!("memtable: RocksDB in {}", directory.display()));
+    }
+
+    modes
+}
+
+fn table(out: &mut String, reports: &[CpuReport]) {
+    let _ = writeln!(
+        out,
+        "{:>4} {:>5} {:>4} {:>8} {:>6} {:>12} {:>7} {:>9} {:>11} {:>8}  result",
+        "CPU",
+        "core",
+        "type",
+        "time, s",
+        "busy %",
+        "MHz max/avg",
+        "max °C",
+        "units",
+        "data errors",
+        "crashes",
+    );
+    for report in reports {
+        let topology = sys::Topology::read(report.cpu);
+        let frequency = report.sum_khz.checked_div(report.samples).map_or_else(
+            || "-".to_owned(),
+            |average| format!("{}/{}", report.max_khz / 1000, average / 1000),
+        );
+        let temperature = if report.max_temperature > 0 {
+            (report.max_temperature / 1000).to_string()
+        } else {
+            "-".to_owned()
+        };
+        let busy = if report.seconds > 0.0 {
+            format!("{:.0}", report.busy_ms as f64 / 10.0 / report.seconds)
+        } else {
+            "-".to_owned()
+        };
+        let _ = writeln!(
+            out,
+            "{:>4} {:>5} {:>4} {:>8.0} {:>6} {:>12} {:>7} {:>9} {:>11} {:>8}  {}",
+            report.cpu,
+            topology.core,
+            topology.kind,
+            report.seconds,
+            busy,
+            frequency,
+            temperature,
+            report.total_units(),
+            report.data_errors(),
+            report.crashes,
+            report.verdict()
+        );
+    }
+}
+
+fn cpus_with(reports: &[CpuReport], verdict: &str) -> String {
+    let cpus: Vec<String> = reports
+        .iter()
+        .filter(|report| report.verdict() == verdict)
+        .map(|report| report.cpu.to_string())
+        .collect();
+
+    if cpus.is_empty() {
+        "none".to_owned()
+    } else {
+        cpus.join(", ")
+    }
+}
+
+struct Outcome<'a> {
+    started: &'a str,
+    reference: &'a str,
+    tested: &'a [CpuReport],
+    background: &'a [CpuReport],
     interrupted: bool,
-) -> String {
+}
+
+fn render(config: &Config, host: &sys::Host, outcome: &Outcome) -> String {
     let mut out = String::new();
     let plan = format!(
-        "{} CPU(s) x {} round(s) x {} s, one CPU at a time, the other CPUs aren't loaded by the tool",
-        config.cpus.len(),
+        "{} CPU(s) x {} round(s), {} s per turn",
+        outcome.tested.len(),
         config.rounds,
         config.seconds
     );
@@ -652,7 +926,7 @@ fn render(
     );
     let _ = writeln!(out);
     for (name, value) in [
-        ("started (UTC)", started),
+        ("started (UTC)", outcome.started),
         ("host", host.name.as_str()),
         ("CPU model", host.model.as_str()),
         ("microcode", host.microcode.as_str()),
@@ -660,12 +934,19 @@ fn render(
         ("load average", host.load.as_str()),
         ("command", config.command_line.as_str()),
         ("plan", plan.as_str()),
-        ("vector code", vector),
-        ("reference", reference),
+        ("vector code", simd::implementation()),
+        ("reference", outcome.reference),
     ] {
         let _ = writeln!(out, "{name:<14}: {value}");
     }
     let _ = writeln!(out, "{:<14}: 0x{:x}", "seed", config.seed);
+    for (index, mode) in describe_modes(config).iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{:<14}: {mode}",
+            if index == 0 { "conditions" } else { "" }
+        );
+    }
     if config.self_test {
         let _ = writeln!(
             out,
@@ -678,35 +959,20 @@ fn render(
         );
     }
 
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "{:>4} {:>5} {:>4} {:>8} {:>13} {:>9} {:>11} {:>8}  result",
-        "CPU", "core", "type", "time, s", "MHz max/avg", "units", "data errors", "crashes",
-    );
-    for report in reports {
-        let topology = sys::Topology::read(report.cpu);
-        let frequency = report.sum_khz.checked_div(report.samples).map_or_else(
-            || "-".to_owned(),
-            |average| format!("{}/{}", report.max_khz / 1000, average / 1000),
-        );
+    let _ = writeln!(out, "\nTested CPUs:");
+    table(&mut out, outcome.tested);
+    if !outcome.background.is_empty() {
         let _ = writeln!(
             out,
-            "{:>4} {:>5} {:>4} {:>8.0} {:>13} {:>9} {:>11} {:>8}  {}",
-            report.cpu,
-            topology.core,
-            topology.kind,
-            report.seconds,
-            frequency,
-            report.total_units(),
-            report.data_errors(),
-            report.crashes,
-            report.verdict()
+            "\nBackground CPUs (they loaded the machine while other CPUs were tested; \
+             their results were verified as well):"
         );
+        table(&mut out, outcome.background);
     }
 
+    let all = || outcome.tested.iter().chain(outcome.background);
     let _ = writeln!(out, "\nWrong results by workload (errors / units):");
-    for report in reports.iter().filter(|report| report.total_units() > 0) {
+    for report in all().filter(|report| report.total_units() > 0) {
         let workloads: Vec<String> = report
             .units
             .iter()
@@ -724,10 +990,10 @@ fn render(
                     .map(|(workload, errors)| format!("{workload} {errors}")),
             )
             .collect();
-        let _ = writeln!(out, "  CPU {:>3}: {}", report.cpu, workloads.join(", "));
+        let _ = writeln!(out, "  {:<21}: {}", report.label(), workloads.join(", "));
     }
 
-    for report in reports {
+    for report in all() {
         let notes = report.skipped.iter().chain(&report.stopped);
         if report.details.is_empty() && notes.clone().next().is_none() {
             continue;
@@ -735,8 +1001,10 @@ fn render(
         let topology = sys::Topology::read(report.cpu);
         let _ = writeln!(
             out,
-            "\nCPU {} (core {}, threads of the core: {}), time is the test time of this CPU:",
-            report.cpu, topology.core, topology.siblings
+            "\n{} (core {}, threads of the core: {}), time is the test time of this CPU:",
+            report.label(),
+            topology.core,
+            topology.siblings
         );
         for note in notes {
             let _ = writeln!(out, "  {note}");
@@ -749,41 +1017,48 @@ fn render(
         }
     }
 
-    let list = |verdict: &str| {
-        let cpus: Vec<String> = reports
-            .iter()
-            .filter(|report| report.verdict() == verdict)
-            .map(|report| report.cpu.to_string())
-            .collect();
-        if cpus.is_empty() {
-            "none".to_owned()
-        } else {
-            cpus.join(", ")
-        }
-    };
     let _ = writeln!(out, "\nSUMMARY");
-    let _ = writeln!(out, "  failed CPUs:     {}", list("FAIL"));
-    let _ = writeln!(out, "  passed CPUs:     {}", list("PASS"));
-    let untested: Vec<&CpuReport> = reports
+    let _ = writeln!(
+        out,
+        "  failed CPUs:     {}",
+        cpus_with(outcome.tested, "FAIL")
+    );
+    let _ = writeln!(
+        out,
+        "  passed CPUs:     {}",
+        cpus_with(outcome.tested, "PASS")
+    );
+    let untested: Vec<String> = outcome
+        .tested
         .iter()
         .filter(|report| !matches!(report.verdict(), "PASS" | "FAIL"))
+        .map(|report| report.cpu.to_string())
         .collect();
     if !untested.is_empty() {
-        let cpus: Vec<String> = untested
-            .iter()
-            .map(|report| report.cpu.to_string())
-            .collect();
-        let _ = writeln!(out, "  not tested CPUs: {}", cpus.join(", "));
+        let _ = writeln!(out, "  not tested CPUs: {}", untested.join(", "));
     }
-    if interrupted {
+    if outcome
+        .background
+        .iter()
+        .any(|report| report.failures() > 0)
+    {
+        let _ = writeln!(
+            out,
+            "  background CPUs with wrong results or crashes: {}",
+            cpus_with(outcome.background, "FAIL")
+        );
+    }
+    if outcome.interrupted {
         let _ = writeln!(out, "  The test was interrupted: the results are partial.");
     }
     let _ = writeln!(
         out,
-        "\n  Every CPU ran the same deterministic single-threaded program on the same data.\n  \
-         The only difference between the rows is the CPU the process was bound to, so wrong\n  \
-         results or crashes which appear only on some CPUs are produced by these CPUs.\n  \
-         A CPU which passed isn't proven healthy: rare faults need a longer test."
+        "\n  Every CPU ran the same deterministic program on the same data. The only difference\n  \
+         between the rows is the CPU the process was bound to, so wrong results or crashes\n  \
+         which appear only on some CPUs are produced by these CPUs.\n  \
+         A PASS means that no fault was seen under the conditions listed above. A degraded\n  \
+         core may fail only at particular frequencies, voltages and temperatures, so a PASS\n  \
+         in one mode doesn't mean that the core is healthy."
     );
 
     out
@@ -797,16 +1072,29 @@ fn supervise(mut config: Config) -> Result<u8, String> {
     sys::ignore_interrupt();
 
     // The fake CPUs of the self-test: a healthy one, one with wrong results, two which crash.
-    let injections: Vec<Option<&str>> = if config.self_test {
+    let mut injections: BTreeMap<usize, &str> = BTreeMap::new();
+    if config.self_test {
         config.pin = false;
         config.cpus = vec![0, 1, 2, 3];
         config.rounds = 1;
         config.seconds = config.seconds.min(6);
-        vec![None, Some("corrupt"), Some("segv"), Some("ill")]
-    } else {
-        vec![None; config.cpus.len()]
-    };
+        config.smt = false;
+        config.background = Vec::new();
+        injections = BTreeMap::from([(1, "corrupt"), (2, "segv"), (3, "ill")]);
+    }
+    if let Some(directory) = &config.memtable {
+        std::fs::create_dir_all(directory)
+            .map_err(|e| format!("the directory {} can't be used: {e}", directory.display()))?;
+    }
 
+    let siblings = |cpu| {
+        if config.pin {
+            sys::siblings(cpu)
+        } else {
+            vec![cpu]
+        }
+    };
+    let turns = turns(&config.cpus, config.smt, siblings);
     let host = sys::Host::read();
     let (started, file_suffix) = sys::utc_now();
 
@@ -816,37 +1104,64 @@ fn supervise(mut config: Config) -> Result<u8, String> {
         host.model,
         host.name
     );
+    for mode in describe_modes(&config) {
+        println!("  {mode}");
+    }
     println!("computing the reference ...");
     let (reference_path, reference) = compute_reference(&config)?;
     println!("reference: {reference}");
 
-    let mut reports: Vec<CpuReport> = config
-        .cpus
+    let mut tested: Vec<CpuReport> = turns
         .iter()
-        .map(|cpu| CpuReport {
-            cpu: *cpu,
-            ..Default::default()
-        })
+        .flatten()
+        .map(|cpu| CpuReport::new(*cpu, false))
         .collect();
+    let mut background: Vec<CpuReport> = config
+        .background
+        .iter()
+        .map(|cpu| CpuReport::new(*cpu, true))
+        .collect();
+    let shared = Shared {
+        config: &config,
+        reference: &reference_path,
+    };
     let mut interrupted = false;
     let mut failure = None;
 
     'rounds: for round in 1..=config.rounds {
-        for (index, inject) in injections.iter().enumerate() {
-            let report = &mut reports[index];
-            let topology = sys::Topology::read(report.cpu);
+        for turn in &turns {
+            let names: Vec<String> = turn.iter().map(ToString::to_string).collect();
+            let topology = sys::Topology::read(turn[0]);
+            let loaded = background
+                .iter()
+                .filter(|report| !turn.contains(&report.cpu))
+                .count();
 
             println!(
-                "round {round}/{}: CPU {} (core {}, type {}): testing for {} s ...",
-                config.rounds, report.cpu, topology.core, topology.kind, config.seconds
+                "round {round}/{}: CPU {} (core {}, type {}){}: testing for {} s ...",
+                config.rounds,
+                names.join("+"),
+                topology.core,
+                topology.kind,
+                if loaded > 0 {
+                    format!(", {loaded} background CPUs")
+                } else {
+                    String::new()
+                },
+                config.seconds
             );
-            match test_cpu(&config, report, &reference_path, *inject) {
-                Ok(Flow::Continue) => println!(
-                    "   -> {}: {} data errors, {} crashes in total",
-                    report.verdict(),
-                    report.data_errors(),
-                    report.crashes
-                ),
+            match run_turn(&shared, turn, &mut tested, &mut background, &injections) {
+                Ok(Flow::Continue) => {
+                    for report in tested.iter().filter(|report| turn.contains(&report.cpu)) {
+                        println!(
+                            "   -> CPU {}: {}: {} data errors, {} crashes in total",
+                            report.cpu,
+                            report.verdict(),
+                            report.data_errors(),
+                            report.crashes
+                        );
+                    }
+                }
                 Ok(Flow::Stop) => {
                     interrupted = true;
                     break 'rounds;
@@ -863,11 +1178,13 @@ fn supervise(mut config: Config) -> Result<u8, String> {
     let text = render(
         &config,
         &host,
-        &started,
-        &reference,
-        crate::simd::implementation(),
-        &reports,
-        interrupted,
+        &Outcome {
+            started: &started,
+            reference: &reference,
+            tested: &tested,
+            background: &background,
+            interrupted,
+        },
     );
     println!("\n{}\n{text}", "=".repeat(78));
 
@@ -887,14 +1204,17 @@ fn supervise(mut config: Config) -> Result<u8, String> {
         return Err(error);
     }
 
-    let failed = reports.iter().any(|report| report.verdict() == "FAIL");
+    let failed = tested
+        .iter()
+        .chain(&background)
+        .any(|report| report.verdict() == "FAIL");
     if config.self_test {
-        let verdicts: Vec<&str> = reports.iter().map(CpuReport::verdict).collect();
+        let verdicts: Vec<&str> = tested.iter().map(CpuReport::verdict).collect();
         let expected = ["PASS", "FAIL", "FAIL", "FAIL"];
         let detected = verdicts == expected
-            && reports[1].data_errors() > 0
-            && reports[2].crashes > 0
-            && reports[3].crashes > 0;
+            && tested[1].data_errors() > 0
+            && tested[2].crashes > 0
+            && tested[3].crashes > 0;
 
         println!(
             "self-test: {}",
@@ -914,4 +1234,35 @@ fn supervise(mut config: Config) -> Result<u8, String> {
     } else {
         0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turns;
+
+    /// A processor with two threads per core for the CPUs below 16, like an i9-13900.
+    fn siblings(cpu: usize) -> Vec<usize> {
+        if cpu < 16 {
+            vec![cpu & !1, cpu | 1]
+        } else {
+            vec![cpu]
+        }
+    }
+
+    #[test]
+    fn turns_are_single_cpus_or_whole_cores() {
+        let cpus = [8, 9, 10, 0, 16];
+
+        assert_eq!(
+            turns(&cpus, false, siblings),
+            [[8], [9], [10], [0], [16]].map(Vec::from)
+        );
+        // The threads of a core are tested together, and a core isn't tested twice.
+        assert_eq!(
+            turns(&cpus, true, siblings),
+            [vec![8, 9], vec![10, 11], vec![0, 1], vec![16]]
+        );
+        assert_eq!(turns(&[9, 8, 9], true, siblings), [vec![8, 9]]);
+        assert_eq!(turns(&[3, 3], false, siblings), [vec![3]]);
+    }
 }

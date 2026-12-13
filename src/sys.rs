@@ -1,6 +1,7 @@
 //! The operating system: the affinity of a process, signals and the description of the host.
 
 use std::fs;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn read_trimmed(path: &str) -> Option<String> {
@@ -239,6 +240,36 @@ impl Topology {
                 .unwrap_or_else(unknown),
         }
     }
+}
+
+/// The CPUs which are threads of the same core as `cpu`, the CPU itself included.
+pub fn siblings(cpu: usize) -> Vec<usize> {
+    read_trimmed(&format!(
+        "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+    ))
+    .and_then(|list| parse_cpu_list(&list).ok())
+    .filter(|cpus| cpus.contains(&cpu))
+    .unwrap_or_else(|| vec![cpu])
+}
+
+/// The temperature of the processor package in thousandths of a degree Celsius.
+pub fn package_temperature() -> Option<u64> {
+    static SENSOR: OnceLock<Option<String>> = OnceLock::new();
+
+    let sensor = SENSOR.get_or_init(|| {
+        let zones = fs::read_dir("/sys/class/thermal").ok()?;
+
+        zones
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|zone| {
+                read_trimmed(&zone.join("type").to_string_lossy()).as_deref()
+                    == Some("x86_pkg_temp")
+            })
+            .map(|zone| zone.join("temp").to_string_lossy().into_owned())
+    });
+
+    read_trimmed(sensor.as_ref()?)?.parse().ok()
 }
 
 /// The current frequency of the CPU in kHz.

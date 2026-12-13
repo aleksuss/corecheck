@@ -1,11 +1,17 @@
 [package]
 name = "corecheck"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 description = "Per-core CPU correctness check: verified memory, compression, JSON and hash workloads, one CPU at a time"
 
+[features]
+# The `memtable` workload: real RocksDB. It needs a C++ compiler and libclang at build time,
+# and the binary isn't fully static then. See the README.
+rocksdb = ["dep:rocksdb"]
+
 [dependencies]
+rocksdb = { version = "0.24", optional = true, default-features = false, features = ["zstd", "bindgen-runtime"] }
 libc = "0.2"
 # liblz4 and zstd are the C libraries, built from the sources bundled with the crates.
 lz4 = "1"
